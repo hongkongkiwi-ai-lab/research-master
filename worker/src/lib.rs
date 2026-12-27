@@ -54,7 +54,7 @@ struct SearchPapersArgs {
 struct SearchByAuthorArgs {
     /// Author name to search for.
     author: String,
-    /// Specific source: openalex, arxiv (default: openalex + arxiv).
+    /// Specific source: openalex, semantic, arxiv (default: openalex + arxiv).
     #[serde(default)]
     source: Option<String>,
     /// Maximum results per source (1-50, default 10).
@@ -245,14 +245,12 @@ fn parse_arxiv_atom(xml: &str) -> Vec<PaperSummary> {
                     }
                 } else if name == "entry" && in_entry {
                     in_entry = false;
-                    let clean_id = id
-                        .split("/abs/")
-                        .nth(1)
-                        .unwrap_or(&id)
-                        .split('v')
-                        .next()
-                        .unwrap_or(&id)
-                        .to_string();
+                    let clean_id = arxiv_base(
+                        id.trim()
+                            .split_once("/abs/")
+                            .map_or(id.trim(), |(_, part)| part),
+                    )
+                    .to_owned();
                     let year = published.get(0..4).and_then(|y| y.parse::<u32>().ok());
                     let url_val = if id.is_empty() {
                         None
@@ -362,9 +360,12 @@ fn parse_openalex_work(w: &Value) -> PaperSummary {
         .or_else(|| w.get("id").and_then(Value::as_str))
         .map(|s| s.to_string());
     let pdf_url = w
-        .get("open_access")
-        .and_then(|oa| oa.get("oa_url"))
+        .pointer("/best_oa_location/pdf_url")
         .and_then(Value::as_str)
+        .or_else(|| {
+            w.pointer("/primary_location/pdf_url")
+                .and_then(Value::as_str)
+        })
         .map(|s| s.to_string());
     let venue = w
         .get("primary_location")
@@ -417,7 +418,7 @@ async fn search_openalex_author(
 ) -> std::result::Result<Vec<PaperSummary>, String> {
     let url = format!(
         "https://api.openalex.org/works?filter=raw_author_name.search:{}&per-page={}",
-        urlencode(author),
+        urlencode(&serde_json::to_string(author.trim()).map_err(|e| e.to_string())?),
         max_results
     );
     let val = http_get_json(&url, &[]).await?;
@@ -509,6 +510,33 @@ async fn search_semantic(
         .map(|arr| arr.iter().map(parse_s2_paper).collect())
         .unwrap_or_default();
     Ok(results)
+}
+
+async fn search_semantic_author(
+    author: &str,
+    limit: usize,
+    key: Option<&str>,
+) -> std::result::Result<Vec<PaperSummary>, String> {
+    let base = "https://api.semanticscholar.org/graph/v1";
+    let headers: Vec<_> = key.map(|k| vec![("x-api-key", k)]).unwrap_or_default();
+    let authors = http_get_json(
+        &format!(
+            "{base}/author/search?query={}&limit=1",
+            urlencode(author.trim())
+        ),
+        &headers,
+    )
+    .await?;
+    let Some(id) = authors.pointer("/data/0/authorId").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    let papers=http_get_json(&format!("{base}/author/{}/papers?limit={limit}&fields=paperId,title,authors,year,venue,citationCount,externalIds,url,openAccessPdf,abstract",urlencode(id)),&headers).await?;
+    Ok(papers["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(parse_s2_paper)
+        .collect())
 }
 
 fn parse_crossref_item(item: &Value) -> PaperSummary {
@@ -747,13 +775,37 @@ async fn search_dblp(
     Ok(results)
 }
 
+fn arxiv_base(id: &str) -> &str {
+    id.rsplit_once('v')
+        .filter(|(_, v)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(id, |(base, _)| base)
+}
+
+fn bare_doi(id: &str) -> &str {
+    let id = id.trim();
+    for prefix in ["https://doi.org/", "http://doi.org/", "doi:"] {
+        if id
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        {
+            return id[prefix.len()..].trim();
+        }
+    }
+    id
+}
+
+fn semantic_id(id: &str) -> String {
+    let id = id.trim();
+    match detect_source_for_id(id) {
+        "crossref" => format!("DOI:{}", bare_doi(id)),
+        "pubmed" => format!("PMID:{id}"),
+        "arxiv" if !id.to_ascii_lowercase().starts_with("arxiv:") => format!("ARXIV:{id}"),
+        _ => id.to_owned(),
+    }
+}
+
 async fn lookup_doi(doi: &str) -> std::result::Result<PaperSummary, String> {
-    let doi = doi.trim().strip_prefix("DOI:").unwrap_or(doi);
-    let clean = doi
-        .trim()
-        .trim_start_matches("https://doi.org/")
-        .trim_start_matches("http://doi.org/")
-        .trim_start_matches("doi:");
+    let clean = bare_doi(doi);
     let url = format!("https://api.crossref.org/works/{}", urlencode(clean));
     let val = http_get_json(&url, &[]).await?;
     let item = val
@@ -767,17 +819,21 @@ fn detect_source_for_id(paper_id: &str) -> &'static str {
     if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return "pubmed";
     }
-    if trimmed.starts_with("http://doi.org/") || trimmed.to_ascii_lowercase().starts_with("doi:") {
-        return "crossref";
-    }
-    if trimmed.starts_with("10.")
-        || trimmed.starts_with("https://doi.org/")
-        || trimmed.starts_with("doi:")
-    {
+    if bare_doi(trimmed).starts_with("10.") {
         "crossref"
     } else if trimmed.starts_with("W") && trimmed[1..].chars().all(|c| c.is_ascii_digit()) {
         "openalex"
     } else if trimmed.to_ascii_lowercase().starts_with("arxiv:")
+        || arxiv_base(trimmed)
+            .split_once('/')
+            .is_some_and(|(archive, num)| {
+                !archive.is_empty()
+                    && archive
+                        .bytes()
+                        .all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'.'))
+                    && num.len() == 7
+                    && num.bytes().all(|b| b.is_ascii_digit())
+            })
         || (trimmed.len() >= 9
             && trimmed.as_bytes().get(4) == Some(&b'.')
             && trimmed[..4].chars().all(|c| c.is_ascii_digit()))
@@ -844,7 +900,7 @@ async fn fetch_semantic(
 ) -> std::result::Result<PaperSummary, String> {
     let url = format!(
                 "https://api.semanticscholar.org/graph/v1/paper/{}?fields=paperId,title,authors,year,venue,citationCount,externalIds,url,openAccessPdf,abstract",
-                urlencode(paper_id.trim())
+                urlencode(&semantic_id(paper_id))
             );
     let headers: Vec<(&str, &str)> = s2_key.map(|k| vec![("x-api-key", k)]).unwrap_or_default();
     let val = http_get_json(&url, &headers).await?;
@@ -864,7 +920,7 @@ async fn get_s2_graph(
     };
     let url = format!(
         "https://api.semanticscholar.org/graph/v1/paper/{}/{}?limit={}&fields=paperId,title,authors,year,venue,citationCount,externalIds,url",
-        urlencode(paper_id.trim()),
+        urlencode(&semantic_id(paper_id)),
         edge,
         max_results
     );
@@ -902,7 +958,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "search_by_author",
-            "description": "Search academic papers by author name across OpenAlex or arXiv.",
+            "description": "Search academic papers by author name across OpenAlex, Semantic Scholar or arXiv.",
             "inputSchema": schema_for::<SearchByAuthorArgs>()
         },
         {
@@ -1021,6 +1077,7 @@ async fn call_tool(name: &str, args: Value, env: &Env) -> Value {
                     "openalex" => search_openalex_author(&a.author, max_results).await,
                     "arxiv" => search_arxiv_author(&a.author, max_results).await,
 
+                    "semantic" => search_semantic_author(&a.author, max_results, s2_ref).await,
                     other => Err(format!("unsupported author source: {other}")),
                 };
                 match res {
@@ -1089,7 +1146,7 @@ async fn call_tool(name: &str, args: Value, env: &Env) -> Value {
             "sources": [
                 { "id": "arxiv", "name": "arXiv", "capabilities": ["search", "author", "get_paper"] },
                 { "id": "openalex", "name": "OpenAlex", "capabilities": ["search", "author", "get_paper"] },
-                { "id": "semantic", "name": "Semantic Scholar", "capabilities": ["search", "get_paper", "citations", "references"] },
+                { "id": "semantic", "name": "Semantic Scholar", "capabilities": ["search", "author", "get_paper", "citations", "references"] },
                 { "id": "crossref", "name": "Crossref", "capabilities": ["search", "doi", "get_paper"] },
                 { "id": "europe_pmc", "name": "Europe PMC / PubMed", "capabilities": ["search"] },
                 { "id": "dblp", "name": "DBLP", "capabilities": ["search"] }
@@ -1102,7 +1159,7 @@ async fn call_tool(name: &str, args: Value, env: &Env) -> Value {
 
 fn cors(mut resp: Response) -> WorkerResult<Response> {
     let h = resp.headers_mut();
-    h.set("Access-Control-Allow-Origin", "*")?;
+    h.set("Vary", "Origin")?;
     h.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")?;
     h.set(
         "Access-Control-Allow-Headers",
@@ -1182,6 +1239,15 @@ async fn handle_one(payload: Value, env: &Env) -> Value {
     }
 }
 
+fn valid_rpc(payload: &Value) -> bool {
+    payload.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && payload.get("method").is_some_and(Value::is_string)
+        && payload.get("params").is_none_or(Value::is_object)
+        && payload
+            .get("id")
+            .is_none_or(|v| v.is_string() || v.is_i64() || v.is_u64())
+}
+
 #[worker::event(fetch)]
 async fn main(mut req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> {
     let path = req.path();
@@ -1234,12 +1300,7 @@ async fn main(mut req: Request, env: Env, _ctx: Context) -> WorkerResult<Respons
         }
     };
 
-    if payload.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-        || payload.get("method").and_then(Value::as_str).is_none()
-        || payload
-            .get("id")
-            .is_some_and(|id| !id.is_number() && !id.is_string())
-    {
+    if !valid_rpc(&payload) {
         return cors(Response::from_json(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}))?.with_status(400));
     }
     if payload.get("id").is_none() {
@@ -1256,6 +1317,43 @@ async fn main(mut req: Request, env: Env, _ctx: Context) -> WorkerResult<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_rpc_before_dispatch() {
+        let ping = json!({"jsonrpc":"2.0","method":"ping"});
+        assert!(valid_rpc(&ping));
+        for invalid in [
+            json!([]),
+            json!([ping]),
+            json!(42),
+            json!({"jsonrpc":"2.0","method":"ping","id":[]}),
+            json!({"jsonrpc":"2.0","method":"ping","params":42}),
+        ] {
+            assert!(!valid_rpc(&invalid));
+        }
+    }
+
+    #[test]
+    fn normalize_paper_ids() {
+        assert_eq!(arxiv_base("solv-int/9701001v2"), "solv-int/9701001");
+        assert_eq!(semantic_id("hep-th/9901001"), "ARXIV:hep-th/9901001");
+        assert_eq!(semantic_id("12345678"), "PMID:12345678");
+        for doi in ["10.1/abc", "doi:10.1/abc", "https://doi.org/10.1/abc"] {
+            assert_eq!(semantic_id(doi), "DOI:10.1/abc");
+        }
+        assert_eq!(semantic_id("ABCDEF1234"), "ABCDEF1234");
+    }
+
+    #[test]
+    fn landing_pages_are_not_pdf_links() {
+        let mut work = json!({"open_access":{"oa_url":"https://example.org/article"}});
+        assert!(parse_openalex_work(&work).pdf_url.is_none());
+        work["primary_location"] = json!({"pdf_url":"https://example.org/paper.pdf"});
+        assert_eq!(
+            parse_openalex_work(&work).pdf_url.as_deref(),
+            Some("https://example.org/paper.pdf")
+        );
+    }
 
     #[test]
     fn detects_paper_id_sources() {

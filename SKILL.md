@@ -51,7 +51,7 @@ research-master sources
 # Stdio MCP (default — for Claude Desktop, Zed, Cursor, Codex, Gemini CLI)
 research-master mcp --stdio
 
-# Native HTTP/SSE at /sse
+# Native Streamable HTTP at http://localhost:3000/ (legacy --transport sse uses /sse)
 research-master mcp --transport http --port 3000
 ```
 
@@ -73,8 +73,8 @@ Example MCP client config:
 | Tool | Description | Available in CF Worker |
 | --- | --- | --- |
 | `search_papers` | Search papers across academic sources with query and year filters | Yes (arXiv, OpenAlex, Semantic Scholar, Crossref, Europe PMC, DBLP) |
-| `search_by_author` | Search papers by author name | Yes (OpenAlex, arXiv) |
-| `get_paper` | Fetch paper metadata by arXiv ID, DOI, OpenAlex ID, or Semantic Scholar ID | Yes |
+| `search_by_author` | Search papers by author name | Yes (OpenAlex, arXiv, Semantic Scholar) |
+| `get_paper` | Fetch paper metadata by arXiv ID, DOI, PMID, OpenAlex ID, or Semantic Scholar ID | Yes |
 | `lookup_by_doi` | Resolve a DOI to full paper metadata | Yes |
 | `get_citations` | List papers citing a target paper | Yes |
 | `get_references` | List papers referenced by a target paper | Yes |
