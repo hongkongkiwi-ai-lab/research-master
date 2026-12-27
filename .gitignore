@@ -78,3 +78,8 @@ lcov.info
 
 # MCP tool cache
 .serena/
+
+# Cloudflare Worker build artifacts
+worker/build/
+worker/target/
+worker/.wrangler/
