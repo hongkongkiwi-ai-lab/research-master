@@ -543,15 +543,15 @@ jobs:
 
           # Copy release assets (upload-artifact keeps the `release/` dir)
           if [ -d release-assets/release ]; then
-            cp -r release-assets/release/* release-packages/ 2>/dev/null || true
+            cp -R release-assets/release/* release-packages/ 2>/dev/null || true
           else
-            cp -r release-assets/* release-packages/ 2>/dev/null || true
+            cp -R release-assets/* release-packages/ 2>/dev/null || true
           fi
 
           # Copy platform packages
           for dir in packages/*; do
             if [ -d "$dir" ]; then
-              cp -r "$dir"/* release-packages/ 2>/dev/null || true
+              cp -R "$dir"/* release-packages/ 2>/dev/null || true
             fi
           done
 

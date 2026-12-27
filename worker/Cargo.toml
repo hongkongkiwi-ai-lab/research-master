@@ -1,0 +1,23 @@
+[package]
+name = "research-master-worker"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "Cloudflare Workers Streamable HTTP MCP endpoint for research-master (pure-HTTP academic APIs)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+quick-xml = "0.41"
+schemars = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+url = "2.5"
+worker = "0.9"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
