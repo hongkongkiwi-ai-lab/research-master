@@ -232,7 +232,7 @@ fn parse_arxiv_atom(xml: &str) -> Vec<PaperSummary> {
                     "summary" => summary.push_str(&text),
                     "published" => published.push_str(&text),
                     "name" if in_author => author_name.push_str(&text),
-                    "arxiv:doi" | "doi" => doi = Some(text),
+                    "arxiv:doi" | "doi" => doi.get_or_insert_with(String::new).push_str(&text),
                     _ => {}
                 }
             }
@@ -290,13 +290,49 @@ fn parse_arxiv_atom(xml: &str) -> Vec<PaperSummary> {
     papers
 }
 
+type Years = std::ops::RangeInclusive<u32>;
+
+fn arxiv_query(query: &str, years: Option<&Years>) -> String {
+    match years {
+        Some(y) => format!(
+            "(all:{query}) AND submittedDate:[{}01010000 TO {}12312359]",
+            y.start(),
+            y.end()
+        ),
+        None => format!("all:{query}"),
+    }
+}
+
+fn europe_pmc_query(query: &str, years: Option<&Years>) -> String {
+    match years {
+        Some(y) => format!("({query}) AND PUB_YEAR:[{} TO {}]", y.start(), y.end()),
+        None => query.to_owned(),
+    }
+}
+
+fn crossref_url(query: &str, years: Option<&Years>, limit: usize) -> String {
+    let mut url = format!(
+        "https://api.crossref.org/works?query={}&rows={limit}",
+        urlencode(query)
+    );
+    if let Some(y) = years {
+        url.push_str(&format!(
+            "&filter=from-pub-date:{}-01-01,until-pub-date:{}-12-31",
+            y.start(),
+            y.end()
+        ));
+    }
+    url
+}
+
 async fn search_arxiv(
     query: &str,
+    years: Option<&Years>,
     max_results: usize,
 ) -> std::result::Result<Vec<PaperSummary>, String> {
     let url = format!(
-        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results={}",
-        urlencode(query),
+        "https://export.arxiv.org/api/query?search_query={}&start=0&max_results={}",
+        urlencode(&arxiv_query(query, years)),
         max_results
     );
     let xml = http_get_text(&url, &[]).await?;
@@ -604,13 +640,10 @@ fn parse_crossref_item(item: &Value) -> PaperSummary {
 
 async fn search_crossref(
     query: &str,
+    years: Option<&Years>,
     max_results: usize,
 ) -> std::result::Result<Vec<PaperSummary>, String> {
-    let url = format!(
-        "https://api.crossref.org/works?query={}&rows={}",
-        urlencode(query),
-        max_results
-    );
+    let url = crossref_url(query, years, max_results);
     let val = http_get_json(&url, &[]).await?;
     let results = val
         .get("message")
@@ -623,11 +656,12 @@ async fn search_crossref(
 
 async fn search_europe_pmc(
     query: &str,
+    years: Option<&Years>,
     max_results: usize,
 ) -> std::result::Result<Vec<PaperSummary>, String> {
     let url = format!(
         "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={}&format=json&pageSize={}",
-        urlencode(query),
+        urlencode(&europe_pmc_query(query, years)),
         max_results
     );
     let val = http_get_json(&url, &[]).await?;
@@ -694,16 +728,57 @@ async fn search_europe_pmc(
 
 async fn search_dblp(
     query: &str,
+    years: Option<&Years>,
     max_results: usize,
 ) -> std::result::Result<Vec<PaperSummary>, String> {
-    let url = format!(
-        "https://dblp.org/search/publ/api?q={}&h={}&format=json",
-        urlencode(query),
-        max_results
-    );
-    let val = http_get_json(&url, &[]).await?;
-    let results = val
-        .get("result")
+    let page_size = if years.is_some() { 100 } else { max_results };
+    let mut papers = Vec::new();
+    let mut offset = 0;
+    // Bound outbound requests for broad queries with few year matches.
+    for _ in 0..20 {
+        let url = format!(
+            "https://dblp.org/search/publ/api?q={}&h={page_size}&f={offset}&format=json",
+            urlencode(query)
+        );
+        let val = http_get_json(&url, &[]).await?;
+        papers.extend(dblp_page(&val, years, max_results - papers.len()));
+        let next = dblp_next_offset(&val, offset, page_size)?;
+        if papers.len() == max_results {
+            return Ok(papers);
+        }
+        let Some(next) = next else {
+            return Ok(papers);
+        };
+        offset = next;
+    }
+    Err("DBLP search exceeded 20 pages. Narrow the search query.".into())
+}
+
+fn dblp_next_offset(
+    val: &Value,
+    offset: usize,
+    page_size: usize,
+) -> std::result::Result<Option<usize>, String> {
+    let hits = &val["result"]["hits"];
+    let number = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .or_else(|| v.as_u64()?.try_into().ok())
+    };
+    let count = hits["hit"].as_array().map_or(0, Vec::len);
+    if number(&hits["@first"]).is_some_and(|first| first != offset) {
+        return Err("DBLP returned an unexpected page offset".into());
+    }
+    let next = offset + count;
+    let more = number(&hits["@total"]).map_or(count == page_size, |n| next < n);
+    if more && count == 0 {
+        return Err("DBLP returned an incomplete page".into());
+    }
+    Ok(more.then_some(next))
+}
+
+fn dblp_page(val: &Value, years: Option<&Years>, remaining: usize) -> Vec<PaperSummary> {
+    val.get("result")
         .and_then(|r| r.get("hits"))
         .and_then(|h| h.get("hit"))
         .and_then(Value::as_array)
@@ -769,10 +844,13 @@ async fn search_dblp(
                         abstract_text: None,
                     }
                 })
+                .filter(|paper| {
+                    years.is_none_or(|range| paper.year.is_some_and(|y| range.contains(&y)))
+                })
+                .take(remaining)
                 .collect()
         })
-        .unwrap_or_default();
-    Ok(results)
+        .unwrap_or_default()
 }
 
 fn arxiv_base(id: &str) -> &str {
@@ -874,7 +952,7 @@ async fn get_paper_by_id(
             if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
                 return Err("Expected numeric PMID".into());
             }
-            search_europe_pmc(&format!("EXT_ID:{id} AND SRC:MED"), 1)
+            search_europe_pmc(&format!("EXT_ID:{id} AND SRC:MED"), None, 1)
                 .await?
                 .into_iter()
                 .find(|paper| paper.id == id)
@@ -1021,7 +1099,7 @@ async fn call_tool(name: &str, args: Value, env: &Env) -> Value {
             let years = if let Some(y) = &a.year {
                 let (start, end) = y.split_once('-').unwrap_or((y, y));
                 match (start.parse::<u32>(), end.parse::<u32>()) {
-                    (Ok(lo), Ok(hi)) if lo <= hi => Some(lo..=hi),
+                    (Ok(lo), Ok(hi)) if 1000 <= lo && lo <= hi && hi <= 9999 => Some(lo..=hi),
                     _ => return tool_err("Expected a year or year range"),
                 }
             } else {
@@ -1032,14 +1110,16 @@ async fn call_tool(name: &str, args: Value, env: &Env) -> Value {
             let sources_len = sources.len();
             for src in sources {
                 let res = match src {
-                    "arxiv" => search_arxiv(&a.query, max_results).await,
+                    "arxiv" => search_arxiv(&a.query, years.as_ref(), max_results).await,
                     "openalex" => search_openalex(&a.query, max_results, a.year.as_deref()).await,
                     "semantic" => {
                         search_semantic(&a.query, max_results, a.year.as_deref(), s2_ref).await
                     }
-                    "crossref" => search_crossref(&a.query, max_results).await,
-                    "europe_pmc" | "pubmed" => search_europe_pmc(&a.query, max_results).await,
-                    "dblp" => search_dblp(&a.query, max_results).await,
+                    "crossref" => search_crossref(&a.query, years.as_ref(), max_results).await,
+                    "europe_pmc" | "pubmed" => {
+                        search_europe_pmc(&a.query, years.as_ref(), max_results).await
+                    }
+                    "dblp" => search_dblp(&a.query, years.as_ref(), max_results).await,
                     other => Err(format!("unsupported worker source: {other}")),
                 };
                 match res {
@@ -1365,13 +1445,48 @@ mod tests {
     }
 
     #[test]
+    fn filter_before_source_limits() {
+        let range = 2023..=2024;
+        assert_eq!(
+            arxiv_query("rust", Some(&range)),
+            "(all:rust) AND submittedDate:[202301010000 TO 202412312359]"
+        );
+        assert_eq!(
+            europe_pmc_query("one OR two", Some(&range)),
+            "(one OR two) AND PUB_YEAR:[2023 TO 2024]"
+        );
+        assert!(crossref_url("rust", Some(&range), 1)
+            .contains("filter=from-pub-date:2023-01-01,until-pub-date:2024-12-31"));
+        let page = json!({"result":{"hits":{"hit":[{"info":{"year":"2022"}},{"info":{"year":"2024"}},{"info":{"year":"2023"}}]}}});
+        let matches = dblp_page(&page, Some(&range), 1);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].year, Some(2024));
+        assert_eq!(dblp_page(&page, None, 1)[0].year, Some(2022));
+    }
+
+    #[test]
+    fn dblp_continues_past_nonmatching_page() {
+        let years = Some(&(2024..=2024));
+        let first =
+            json!({"result":{"hits":{"@first":"0","@total":"2","hit":[{"info":{"year":"2023"}}]}}});
+        let second =
+            json!({"result":{"hits":{"@first":"1","@total":"2","hit":[{"info":{"year":"2024"}}]}}});
+        assert!(dblp_page(&first, years, 1).is_empty());
+        assert_eq!(dblp_next_offset(&first, 0, 1).unwrap(), Some(1));
+        assert!(dblp_next_offset(&first, 1, 1).is_err());
+        assert_eq!(dblp_page(&second, years, 1)[0].year, Some(2024));
+        assert_eq!(dblp_next_offset(&second, 1, 1).unwrap(), None);
+    }
+
+    #[test]
     fn parses_arxiv_atom_entry() {
-        let xml = r#"<feed><entry><id>http://arxiv.org/abs/2301.12345v1</id><title>Test &amp; Paper &#35;1</title><summary>Abstract text</summary><published>2023-01-30T00:00:00Z</published><author><name>Ada Lovelace</name></author></entry></feed>"#;
+        let xml = r#"<feed xmlns:arxiv="http://arxiv.org/schemas/atom"><entry><arxiv:doi>10.1234/a&amp;b</arxiv:doi><id>http://arxiv.org/abs/2301.12345v1</id><title>Test &amp; Paper &#35;1</title><summary>Abstract text</summary><published>2023-01-30T00:00:00Z</published><author><name>Ada Lovelace</name></author></entry></feed>"#;
         let papers = parse_arxiv_atom(xml);
         assert_eq!(papers.len(), 1);
         assert_eq!(papers[0].id, "2301.12345");
         assert_eq!(papers[0].title, "Test & Paper #1");
         assert_eq!(papers[0].authors, vec!["Ada Lovelace"]);
         assert_eq!(papers[0].year, Some(2023));
+        assert_eq!(papers[0].doi.as_deref(), Some("10.1234/a&b"));
     }
 }
