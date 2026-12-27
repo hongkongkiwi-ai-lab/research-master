@@ -754,6 +754,14 @@ async fn search_dblp(
     Err("DBLP search exceeded 20 pages. Narrow the search query.".into())
 }
 
+fn dblp_hits(val: &Value) -> &[Value] {
+    match &val["result"]["hits"]["hit"] {
+        Value::Array(items) => items,
+        hit @ Value::Object(_) => std::slice::from_ref(hit),
+        _ => &[],
+    }
+}
+
 fn dblp_next_offset(
     val: &Value,
     offset: usize,
@@ -765,12 +773,13 @@ fn dblp_next_offset(
             .and_then(|s| s.parse::<usize>().ok())
             .or_else(|| v.as_u64()?.try_into().ok())
     };
-    let count = hits["hit"].as_array().map_or(0, Vec::len);
+    let count = dblp_hits(val).len();
     if number(&hits["@first"]).is_some_and(|first| first != offset) {
         return Err("DBLP returned an unexpected page offset".into());
     }
     let next = offset + count;
-    let more = number(&hits["@total"]).map_or(count == page_size, |n| next < n);
+    let window = number(&hits["@computed"]).or_else(|| number(&hits["@total"]));
+    let more = window.map_or(count == page_size, |n| next < n);
     if more && count == 0 {
         return Err("DBLP returned an incomplete page".into());
     }
@@ -778,79 +787,71 @@ fn dblp_next_offset(
 }
 
 fn dblp_page(val: &Value, years: Option<&Years>, remaining: usize) -> Vec<PaperSummary> {
-    val.get("result")
-        .and_then(|r| r.get("hits"))
-        .and_then(|h| h.get("hit"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|h| h.get("info"))
-                .map(|info| {
-                    let id = info
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let title = info
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let authors = match info.get("authors").and_then(|a| a.get("author")) {
-                        Some(Value::Array(arr)) => arr
-                            .iter()
-                            .filter_map(|a| {
-                                a.get("text")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| a.as_str())
-                                    .map(|s| s.to_string())
-                            })
-                            .collect(),
-                        Some(Value::Object(obj)) => obj
-                            .get("text")
+    dblp_hits(val)
+        .iter()
+        .filter_map(|h| h.get("info"))
+        .map(|info| {
+            let id = info
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let title = info
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let authors = match info.get("authors").and_then(|a| a.get("author")) {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|a| {
+                        a.get("text")
                             .and_then(Value::as_str)
-                            .map(|s| vec![s.to_string()])
-                            .unwrap_or_default(),
-                        Some(Value::String(s)) => vec![s.clone()],
-                        _ => Vec::new(),
-                    };
-                    let year = info
-                        .get("year")
-                        .and_then(Value::as_str)
-                        .and_then(|y| y.parse::<u32>().ok());
-                    let doi = info
-                        .get("doi")
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_string());
-                    let url = info
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_string());
-                    let venue = info
-                        .get("venue")
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_string());
-                    PaperSummary {
-                        id,
-                        source: "dblp".to_string(),
-                        title,
-                        authors,
-                        year,
-                        doi,
-                        url,
-                        pdf_url: None,
-                        venue,
-                        citations: None,
-                        abstract_text: None,
-                    }
-                })
-                .filter(|paper| {
-                    years.is_none_or(|range| paper.year.is_some_and(|y| range.contains(&y)))
-                })
-                .take(remaining)
-                .collect()
+                            .or_else(|| a.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect(),
+                Some(Value::Object(obj)) => obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default(),
+                Some(Value::String(s)) => vec![s.clone()],
+                _ => Vec::new(),
+            };
+            let year = info
+                .get("year")
+                .and_then(Value::as_str)
+                .and_then(|y| y.parse::<u32>().ok());
+            let doi = info
+                .get("doi")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let url = info
+                .get("url")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            let venue = info
+                .get("venue")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            PaperSummary {
+                id,
+                source: "dblp".to_string(),
+                title,
+                authors,
+                year,
+                doi,
+                url,
+                pdf_url: None,
+                venue,
+                citations: None,
+                abstract_text: None,
+            }
         })
-        .unwrap_or_default()
+        .filter(|paper| years.is_none_or(|range| paper.year.is_some_and(|y| range.contains(&y))))
+        .take(remaining)
+        .collect()
 }
 
 fn arxiv_base(id: &str) -> &str {
@@ -1462,6 +1463,26 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].year, Some(2024));
         assert_eq!(dblp_page(&page, None, 1)[0].year, Some(2022));
+    }
+
+    #[test]
+    fn dblp_single_hit_is_parsed_and_counted() {
+        let page =
+            json!({"result":{"hits":{"@total":"1","hit":{"info":{"key":"single","year":"2024"}}}}});
+        let papers = dblp_page(&page, None, 1);
+        assert_eq!(papers.len(), 1);
+        assert_eq!(papers[0].id, "single");
+        assert_eq!(dblp_next_offset(&page, 0, 1).unwrap(), None);
+        assert_eq!(
+            dblp_next_offset(&json!({"result":{"hits":{"@total":0}}}), 0, 1).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn dblp_stops_at_computed_window() {
+        let page = json!({"result":{"hits":{"@first":1,"@computed":"2","@total":"50","hit":[{"info":{"year":"2023"}}]}}});
+        assert_eq!(dblp_next_offset(&page, 1, 1).unwrap(), None);
     }
 
     #[test]
