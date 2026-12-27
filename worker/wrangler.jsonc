@@ -1,7 +1,7 @@
 {
   "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
   "name": "research-master-mcp",
-  "main": "build/worker/shim.mjs",
+  "main": "build/index.js",
   "compatibility_date": "2026-11-21",
   "observability": {
     "enabled": true

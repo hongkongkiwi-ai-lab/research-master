@@ -51,11 +51,8 @@ research-master sources
 # Stdio MCP (default — for Claude Desktop, Zed, Cursor, Codex, Gemini CLI)
 research-master mcp --stdio
 
-# Streamable HTTP MCP at /mcp
+# Native HTTP/SSE at /sse
 research-master mcp --transport http --port 3000
-
-# Restrict to open-license works only
-research-master mcp --stdio --license open
 ```
 
 Example MCP client config:
@@ -76,7 +73,7 @@ Example MCP client config:
 | Tool | Description | Available in CF Worker |
 | --- | --- | --- |
 | `search_papers` | Search papers across academic sources with query and year filters | Yes (arXiv, OpenAlex, Semantic Scholar, Crossref, Europe PMC, DBLP) |
-| `search_by_author` | Search papers by author name | Yes (OpenAlex, arXiv, Semantic Scholar) |
+| `search_by_author` | Search papers by author name | Yes (OpenAlex, arXiv) |
 | `get_paper` | Fetch paper metadata by arXiv ID, DOI, OpenAlex ID, or Semantic Scholar ID | Yes |
 | `lookup_by_doi` | Resolve a DOI to full paper metadata | Yes |
 | `get_citations` | List papers citing a target paper | Yes |
@@ -88,12 +85,13 @@ Example MCP client config:
 
 The `worker/` directory contains a pure Rust WASM Cloudflare Worker (`worker = "0.9"`) exposing the core pure-HTTP academic search, lookup, and citation tools over Streamable HTTP at `/mcp` and a health check at `/health`.
 
-Optional secrets:
+Worker secrets:
 - `SEMANTIC_SCHOLAR_API_KEY`: Higher rate limits for Semantic Scholar Graph API.
-- `MCP_API_KEY`: Optional Bearer token for `/mcp`.
+- `MCP_API_KEY`: Required Bearer token for `/mcp`.
 
 ```bash
 cd worker
 ./build.sh
+wrangler secret put MCP_API_KEY
 wrangler deploy
 ```

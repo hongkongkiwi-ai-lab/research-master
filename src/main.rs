@@ -649,7 +649,7 @@ enum Commands {
         format: ExportFormat,
 
         /// Output file (stdout if not specified)
-        #[arg(short, long, short = 'O')]
+        #[arg(long, short = 'O')]
         output: Option<PathBuf>,
 
         /// Source to search if no input file provided
