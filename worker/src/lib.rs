@@ -10,7 +10,8 @@ use worker::{
 const SERVER_NAME: &str = "research-master";
 const SERVER_VERSION: &str = "0.1.0";
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
-const USER_AGENT: &str = "research-master-worker/0.1.0 (https://github.com/hongkongkiwi/research-master)";
+const USER_AGENT: &str =
+    "research-master-worker/0.1.0 (https://github.com/hongkongkiwi/research-master)";
 
 #[derive(Debug, Clone, Serialize)]
 struct PaperSummary {
@@ -237,7 +238,11 @@ fn parse_arxiv_atom(xml: &str) -> Vec<PaperSummary> {
                         .unwrap_or(&id)
                         .to_string();
                     let year = published.get(0..4).and_then(|y| y.parse::<u32>().ok());
-                    let url_val = if id.is_empty() { None } else { Some(id.clone()) };
+                    let url_val = if id.is_empty() {
+                        None
+                    } else {
+                        Some(id.clone())
+                    };
                     let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
                     let clean_abs = summary.split_whitespace().collect::<Vec<_>>().join(" ");
                     papers.push(PaperSummary {
@@ -271,7 +276,10 @@ fn parse_arxiv_atom(xml: &str) -> Vec<PaperSummary> {
     papers
 }
 
-async fn search_arxiv(query: &str, max_results: usize) -> std::result::Result<Vec<PaperSummary>, String> {
+async fn search_arxiv(
+    query: &str,
+    max_results: usize,
+) -> std::result::Result<Vec<PaperSummary>, String> {
     let url = format!(
         "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results={}",
         urlencode(query),
@@ -281,7 +289,10 @@ async fn search_arxiv(query: &str, max_results: usize) -> std::result::Result<Ve
     Ok(parse_arxiv_atom(&xml))
 }
 
-async fn search_arxiv_author(author: &str, max_results: usize) -> std::result::Result<Vec<PaperSummary>, String> {
+async fn search_arxiv_author(
+    author: &str,
+    max_results: usize,
+) -> std::result::Result<Vec<PaperSummary>, String> {
     let url = format!(
         "https://export.arxiv.org/api/query?search_query=au:{}&start=0&max_results={}",
         urlencode(author),
@@ -685,8 +696,14 @@ async fn search_dblp(
                         .get("year")
                         .and_then(Value::as_str)
                         .and_then(|y| y.parse::<u32>().ok());
-                    let doi = info.get("doi").and_then(Value::as_str).map(|s| s.to_string());
-                    let url = info.get("url").and_then(Value::as_str).map(|s| s.to_string());
+                    let doi = info
+                        .get("doi")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string());
+                    let url = info
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string());
                     let venue = info
                         .get("venue")
                         .and_then(Value::as_str)
@@ -727,7 +744,10 @@ async fn lookup_doi(doi: &str) -> std::result::Result<PaperSummary, String> {
 
 fn detect_source_for_id(paper_id: &str) -> &'static str {
     let trimmed = paper_id.trim();
-    if trimmed.starts_with("10.") || trimmed.starts_with("https://doi.org/") || trimmed.starts_with("doi:") {
+    if trimmed.starts_with("10.")
+        || trimmed.starts_with("https://doi.org/")
+        || trimmed.starts_with("doi:")
+    {
         "crossref"
     } else if trimmed.starts_with("W") && trimmed[1..].chars().all(|c| c.is_ascii_digit()) {
         "openalex"
@@ -754,7 +774,10 @@ async fn get_paper_by_id(
                 .trim()
                 .trim_start_matches("arXiv:")
                 .trim_start_matches("arxiv:");
-            let url = format!("https://export.arxiv.org/api/query?id_list={}", urlencode(clean));
+            let url = format!(
+                "https://export.arxiv.org/api/query?id_list={}",
+                urlencode(clean)
+            );
             let xml = http_get_text(&url, &[]).await?;
             parse_arxiv_atom(&xml)
                 .into_iter()
@@ -763,7 +786,11 @@ async fn get_paper_by_id(
         }
         "crossref" => lookup_doi(paper_id).await,
         "openalex" => {
-            let clean = paper_id.trim().rsplit('/').next().unwrap_or(paper_id.trim());
+            let clean = paper_id
+                .trim()
+                .rsplit('/')
+                .next()
+                .unwrap_or(paper_id.trim());
             let url = format!("https://api.openalex.org/works/{}", urlencode(clean));
             let val = http_get_json(&url, &[]).await?;
             Ok(parse_openalex_work(&val))
@@ -1084,7 +1111,10 @@ async fn handle_one(payload: Value, env: &Env) -> Value {
         }),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             let result = call_tool(name, args, env).await;
             json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }

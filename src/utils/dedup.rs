@@ -79,11 +79,7 @@ fn are_duplicates(a: &Paper, b: &Paper) -> bool {
     }
 
     // Check exact title match after cleaning
-    if normalize_title(&title_a) == normalize_title(&title_b) && authors_match(a, b) {
-        return true;
-    }
-
-    false
+    normalize_title(&title_a) == normalize_title(&title_b) && authors_match(a, b)
 }
 
 fn normalized_doi(paper: &Paper) -> Option<String> {
