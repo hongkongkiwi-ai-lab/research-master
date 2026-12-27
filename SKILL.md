@@ -85,6 +85,8 @@ Example MCP client config:
 
 The `worker/` directory contains a pure Rust WASM Cloudflare Worker (`worker = "0.9"`) exposing the core pure-HTTP academic search, lookup, and citation tools over Streamable HTTP at `/mcp` and a health check at `/health`.
 
+Build with Rust 1.91 or newer, the `wasm32-unknown-unknown` target and `cargo install worker-build --version 0.9.0 --locked`.
+
 Worker secrets:
 - `SEMANTIC_SCHOLAR_API_KEY`: Higher rate limits for Semantic Scholar Graph API.
 - `MCP_API_KEY`: Required Bearer token for `/mcp`.

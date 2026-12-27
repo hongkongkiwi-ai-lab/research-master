@@ -2,7 +2,7 @@
 name = "research-master-worker"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.91"
 description = "Cloudflare Workers Streamable HTTP MCP endpoint for research-master (pure-HTTP academic APIs)"
 license = "MIT"
 
